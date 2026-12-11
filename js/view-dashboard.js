@@ -15,6 +15,72 @@
     return `<span class="${good ? 'pos' : 'neg'}">${d > 0 ? '▲' : '▼'} ${App.pct(Math.abs(d))}</span> vs mes anterior`;
   };
 
+  // ---- Seguros e impuestos: se deducen de los recibos (categorías Seg:* e Imp:*) ----
+  const pad = (n) => String(n).padStart(2, '0');
+  const addM = (iso, n) => { // suma meses a una fecha ISO sin pasar por UTC
+    let [y, m, d] = iso.split('-').map(Number); m += n; y += Math.floor((m - 1) / 12); m = ((m - 1) % 12 + 12) % 12 + 1;
+    return `${y}-${pad(m)}-${pad(Math.min(d, new Date(y, m, 0).getDate()))}`;
+  };
+  const sinAcentos = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const provKey = (b) => { const w = sinAcentos(b).replace(/[^a-z0-9 ]/g, ' ').trim().split(/\s+/)[0] || ''; return w.length >= 3 ? w : ''; };
+  const PER = [[45, 'Mensual', 1, 'mes'], [110, 'Trimestral', 3, 'trimestre'], [200, 'Semestral', 6, 'semestre'], [Infinity, 'Anual', 12, 'año']];
+
+  // Agrupa los recibos de una categoría (p. ej. 'Seg') por subcategoría + bien + compañía
+  App.recibosPorConcepto = (prefijo, eom, ambito) => {
+    const desde12 = addM(eom, -12);
+    const mv = App.filterMovs({ desde: addM(eom, -24), hasta: eom, ambito })
+      .filter(m => m.estado !== 'AR' && (m.agrup || '').toLowerCase().startsWith(prefijo.toLowerCase() + ':') && +m.importe);
+    const g = {};
+    mv.forEach(m => { const k = [m.agrup, m.activo || '', provKey(m.beneficiario)].join('|'); (g[k] = g[k] || []).push(m); });
+    // los recibos sin compañía se unen al único grupo con la misma subcategoría y bien
+    Object.keys(g).filter(k => k.endsWith('|')).forEach(k => {
+      const hermanos = Object.keys(g).filter(x => x !== k && x.startsWith(k));
+      if (hermanos.length === 1) { g[hermanos[0]].push(...g[k]); delete g[k]; }
+    });
+    const year = eom.slice(0, 4), prevYear = String(+year - 1);
+    return Object.values(g).map(v => {
+      v.sort((a, b) => a.fecha.localeCompare(b.fecha));
+      const pagos = v.filter(m => +m.importe < 0), ult = pagos[pagos.length - 1];
+      if (!ult || ult.fecha <= desde12) return null; // sin recibos en los últimos 12 meses: dado de baja
+      // fechas distintas de pago (un recibo partido en varios apuntes el mismo día cuenta una vez)
+      const fechas = [...new Set(pagos.map(m => m.fecha))];
+      const dias = fechas.slice(1).map((f, i) => (new Date(f) - new Date(fechas[i])) / 864e5).filter(d => d >= 20).sort((a, b) => a - b);
+      const med = dias.length ? dias[Math.floor(dias.length / 2)] : Infinity;
+      const [, periodo, meses, unidad] = PER.find(p => med <= p[0]);
+      const ult12 = v.filter(m => m.fecha > desde12);
+      // próximo recibo: para pagos fraccionados (IBI en 2 plazos…) el primero de los del último año desplazado 12 meses
+      const proximo = meses === 12 ? pagos.filter(m => m.fecha > desde12).map(m => addM(m.fecha, 12)).sort()[0] : addM(ult.fecha, meses);
+      const conNombre = v.filter(m => m.beneficiario).pop();
+      return {
+        agrup: ult.agrup, sub: App.subName(ult.agrup) || ult.agrup.split(':')[1], activo: ult.activo || '', bien: ult.activo ? App.bienName(ult.activo) : '',
+        compania: conNombre ? conNombre.beneficiario : String(ult.concepto || '').replace(/^(adeudo|recibo)( de)?\s*/i, '').split(/[;:]/)[0].slice(0, 32),
+        periodo, unidad, cuota: -App.round2(pagos.filter(m => m.fecha === ult.fecha).reduce((a, m) => a + (+m.importe), 0)), ultimo: ult.fecha, cuenta: ult.cuenta, proximo,
+        anual: -App.round2(ult12.reduce((a, m) => a + (+m.importe), 0)),
+        ano: -App.round2(v.filter(m => m.fecha.startsWith(year)).reduce((a, m) => a + (+m.importe), 0)),
+        anoPrev: -App.round2(v.filter(m => m.fecha.startsWith(prevYear)).reduce((a, m) => a + (+m.importe), 0)),
+        devuelto: v.some(m => +m.importe > 0 && m.fecha >= ult.fecha), movs: v
+      };
+    }).filter(Boolean);
+  };
+
+  App.resumenSeguros = (eom, ambito) => {
+    // fecha de renovación conocida en las plantillas (p. ej. Plan Estar Seguro)
+    const ren = {};
+    (App.state.plantillas || []).forEach(t => (t.lineas || []).forEach(l => { if (l.renovacion && l.agrup) ren[l.agrup + '|' + (l.activo || '')] = l.renovacion; }));
+    return App.recibosPorConcepto('Seg', eom, ambito).filter(r => !/^seg:liq$/i.test(r.agrup))
+      .map(r => ({ ...r, renovacion: ren[r.agrup + '|' + r.activo] || (r.periodo === 'Anual' ? r.proximo : '') }))
+      .sort((a, b) => (a.renovacion || a.proximo).localeCompare(b.renovacion || b.proximo));
+  };
+  App.resumenImpuestos = (eom, ambito) => App.recibosPorConcepto('Imp', eom, ambito).sort((a, b) => a.proximo.localeCompare(b.proximo));
+
+  const fechaCel = (iso, aviso) => {
+    if (!iso) return '<span class="muted">—</span>';
+    const d = Math.round((new Date(iso) - new Date(App.today())) / 864e5);
+    const tag = aviso && d >= 0 && d <= 30 ? ` <span class="tag warn">en ${d} días</span>` : aviso && d < 0 && d > -45 ? ' <span class="tag bad" title="Debería haberse cobrado ya">¿pendiente?</span>'
+      : aviso && d <= -45 ? ' <span class="tag" title="No hay recibos desde hace tiempo: puede estar dado de baja o clasificado con otra categoría">¿baja?</span>' : '';
+    return `<span hidden>${iso}</span>${App.fdate(iso)}${tag}`; // el ISO oculto permite ordenar por fecha
+  };
+
   App.views.dashboard = (el, params) => {
     if (!App.state.movimientos.length && !App.state.cuentas.length) {
       el.innerHTML = `<div class="page-head"><h1>Bienvenido a Mi Economía</h1></div>
@@ -54,6 +120,31 @@
     const ytd = App.summarize(App.filterMovs({ desde: ym.slice(0, 4) + '-01-01', hasta: eom, area, ambito }));
     const actRows = Object.entries(ytd.byActivo).map(([k, v]) => ({ activo: k, nombre: App.bienName(k), ingresos: v.ingresos, gastos: v.gastos, neto: v.ingresos - v.gastos })).filter(r => App.idx.bien[r.activo]).sort((a, b) => b.neto - a.neto);
     const ptRows = App.state.prestamos.filter(p => p.capitalPendiente).map(p => { const sch = App.loanSchedule(p); const r = sch.find(x => x.ym === App.addMonths(ym, 1)) || sch[0]; return { id: p.id, entidad: p.entidad, pendiente: App.loanPending(p, ym), cuota: r ? r.cuota : p.cuota, fin: sch.length ? sch[sch.length - 1].ym : '' }; });
+
+    const segRows = App.resumenSeguros(eom, ambito), impRows = App.resumenImpuestos(eom, ambito);
+    const segAnual = App.round2(segRows.reduce((a, r) => a + r.anual, 0));
+    const impAno = App.round2(impRows.reduce((a, r) => a + r.ano, 0)), impPrev = App.round2(impRows.reduce((a, r) => a + r.anoPrev, 0));
+    const verMovs = (r) => `movimientos?categoria=${encodeURIComponent(App.catName(r.agrup))}`;
+    const segCols = [
+      { label: 'Seguro', get: r => r.sub, html: r => App.esc(r.sub) + (r.devuelto ? ' <span class="tag bad" title="Hay un recibo devuelto o anulado después del último pago: comprueba si la póliza sigue en vigor">devuelto / anulado</span>' : '') },
+      { label: 'Bien / persona cubierta', get: r => r.bien || r.activo, html: r => r.activo ? App.esc(r.bien || r.activo) : '<span class="muted">General</span>' },
+      { label: 'Compañía', key: 'compania' },
+      { label: 'Pago', get: r => r.cuota, num: 1, html: r => `${App.eur(r.cuota)} <span class="muted small">/ ${r.unidad}</span>` },
+      { label: 'Coste anual', key: 'anual', money: 1 },
+      { label: 'Último recibo', get: r => r.ultimo, html: r => fechaCel(r.ultimo) },
+      { label: 'Próximo recibo', get: r => r.proximo, html: r => fechaCel(r.proximo, true) },
+      { label: 'Vencimiento / renovación', get: r => r.renovacion, html: r => fechaCel(r.renovacion, true) },
+      { label: 'Cuenta', key: 'cuenta' }];
+    const impCols = [
+      { label: 'Impuesto', key: 'sub' },
+      { label: 'Bien / concepto', get: r => r.bien || r.activo, html: r => r.activo ? App.esc(r.bien || r.activo) : '<span class="muted">General</span>' },
+      { label: 'Organismo', key: 'compania' },
+      { label: 'Último pago', get: r => r.cuota, num: 1, html: r => `${App.eur(r.cuota)} <span class="muted small">${App.fdate(r.ultimo)}</span>` },
+      { label: 'Pagado ' + ym.slice(0, 4), key: 'ano', money: 1 },
+      { label: 'Año ' + (+ym.slice(0, 4) - 1), key: 'anoPrev', money: 1 },
+      { label: 'Próximo previsto', get: r => r.proximo, html: r => fechaCel(r.proximo, true) },
+      { label: 'Cuenta', key: 'cuenta' }];
+    const conClick = (rows) => rows.map(r => ({ ...r, _attrs: `data-go="${App.esc(verMovs(r))}" style="cursor:pointer" title="Ver movimientos"` }));
 
     el.innerHTML = `
       <div class="page-head">
@@ -107,7 +198,14 @@
           <div class="card"><h2>Préstamos</h2>
             ${App.table([{ label: 'Préstamo', key: 'id' }, { label: 'Entidad', key: 'entidad' }, { label: 'Pendiente', key: 'pendiente', money: 1 }, { label: 'Cuota', key: 'cuota', money: 1 }, { label: 'Fin', get: r => r.fin ? App.monthShort(r.fin) : '' }], ptRows, { color: false })}</div>
         </div>
-      </div>`;
+      </div>
+      <div class="card mt" id="cardSeg"><h2>🛡️ Seguros · coste anual ${App.eur(segAnual)}</h2>
+        ${segRows.length ? App.table(segCols, conClick(segRows), { color: false, maxH: '380px', total: ['Total', '', '', '', segAnual, '', '', '', ''] }) : '<p class="muted">No hay recibos de seguros (categoría Seg) en los últimos 12 meses.</p>'}
+        <p class="small muted">Pólizas con algún recibo en los 12 meses anteriores a ${App.fdate(eom)}. El pago y la periodicidad salen del último recibo; la renovación, de las plantillas (Maestro › Plantillas) o, en pólizas anuales, del recibo del año anterior. Pulsa una fila para ver sus movimientos.</p></div>
+      <div class="card mt" id="cardImp"><h2>🏛️ Impuestos · ${ym.slice(0, 4)}: ${App.eur(impAno)} <span class="muted small">(${+ym.slice(0, 4) - 1}: ${App.eur(impPrev)})</span></h2>
+        ${impRows.length ? App.table(impCols, conClick(impRows), { color: false, maxH: '380px', total: ['Total', '', '', '', impAno, impPrev, '', ''] }) : '<p class="muted">No hay pagos de impuestos (categoría Imp) en los últimos 12 meses.</p>'}
+        <p class="small muted">"Pagado" es el neto del año hasta ${App.fdate(eom)} (las devoluciones restan). El próximo previsto repite la fecha del pago de hace un año; en impuestos fraccionados (IBI en plazos) muestra el siguiente plazo.</p></div>`;
+    el.querySelectorAll('#cardSeg tr[data-go], #cardImp tr[data-go]').forEach(tr => tr.onclick = () => App.go(tr.dataset.go));
 
     const go = (m, a = area, am = ambito) => App.go(`dashboard?mes=${m}${a ? '&area=' + a : ''}&ambito=${am}`);
     const ambS = App.$('#ambSel'); if (ambS) ambS.onchange = (e) => go(ym, area, e.target.value);
@@ -143,6 +241,8 @@
       { name: 'Evolución 12m', rows: last12.map((m, i) => ({ Mes: m, Ingresos: App.round2(evo[i].ingresos), Gastos: App.round2(evo[i].gastos), Ahorro: App.round2(evo[i].ahorro) })) },
       { name: 'Activos', rows: actRows.map(r => ({ Activo: r.activo, Nombre: r.nombre, Ingresos: App.round2(r.ingresos), Gastos: App.round2(r.gastos), Neto: App.round2(r.neto) })) },
       { name: 'Préstamos', rows: ptRows.map(r => ({ Prestamo: r.id, Entidad: r.entidad, Pendiente: App.round2(r.pendiente || 0), Cuota: r.cuota, Fin: r.fin })) },
+      { name: 'Seguros', rows: segRows.map(r => ({ Seguro: r.sub, Bien: r.bien || r.activo, Compania: r.compania, Pago: App.round2(r.cuota), Periodicidad: r.periodo, CosteAnual: r.anual, UltimoRecibo: App.fdate(r.ultimo), ProximoRecibo: App.fdate(r.proximo), Renovacion: r.renovacion ? App.fdate(r.renovacion) : '', Cuenta: r.cuenta })) },
+      { name: 'Impuestos', rows: impRows.map(r => ({ Impuesto: r.sub, Bien: r.bien || r.activo, Organismo: r.compania, UltimoPago: App.round2(r.cuota), Fecha: App.fdate(r.ultimo), ['Pagado' + ym.slice(0, 4)]: r.ano, ['Pagado' + (+ym.slice(0, 4) - 1)]: r.anoPrev, ProximoPrevisto: App.fdate(r.proximo), Cuenta: r.cuenta })) },
       { name: 'Movimientos', rows: App.movsToRows(movs) }
     ]);
     App.$('#pdf').onclick = () => App.exportPDF(`Dashboard_${ym}`, 'Dashboard mensual · ' + App.monthName(ym), area ? 'Área: ' + App.areaName(area) : 'Todas las áreas', [
@@ -152,7 +252,9 @@
       { heading: 'Resumen por área', head: ['Área', 'Ingresos', 'Gastos', 'Neto'], body: areaRows.map(r => [r.area, App.num(r.ingresos), App.num(r.gastos), App.num(r.neto)]), foot: ['Total', App.num(s.ingresos), App.num(s.gastos), App.num(s.ahorro)], numCols: [1, 2, 3] },
       { heading: 'Categorías', head: ['Categoría', 'Ingresos', 'Gastos', 'Neto'], body: catRows.map(r => [r.cat, App.num(r.ingresos), App.num(r.gastos), App.num(r.neto)]), numCols: [1, 2, 3] },
       { heading: 'Saldo por cuenta', head: ['Cuenta', 'Entidad', 'Grupo', 'Saldo'], body: ctaRows.map(r => [r.id, r.banco, r.grupo, App.num(r.saldo)]), numCols: [3] },
-      { heading: 'Préstamos', head: ['Préstamo', 'Entidad', 'Pendiente', 'Cuota', 'Fin'], body: ptRows.map(r => [r.id, r.entidad, App.num(r.pendiente), App.num(r.cuota), r.fin]), numCols: [2, 3] }
+      { heading: 'Préstamos', head: ['Préstamo', 'Entidad', 'Pendiente', 'Cuota', 'Fin'], body: ptRows.map(r => [r.id, r.entidad, App.num(r.pendiente), App.num(r.cuota), r.fin]), numCols: [2, 3] },
+      { heading: 'Seguros', head: ['Seguro', 'Bien', 'Compañía', 'Pago', 'Anual', 'Próximo', 'Renovación'], body: segRows.map(r => [r.sub, r.bien || r.activo || 'General', r.compania, App.num(r.cuota) + ' / ' + r.unidad, App.num(r.anual), App.fdate(r.proximo), r.renovacion ? App.fdate(r.renovacion) : '']), foot: ['Total', '', '', '', App.num(segAnual), '', ''], numCols: [3, 4] },
+      { heading: 'Impuestos', head: ['Impuesto', 'Bien', 'Organismo', 'Último pago', 'Pagado ' + ym.slice(0, 4), 'Año ' + (+ym.slice(0, 4) - 1), 'Próximo'], body: impRows.map(r => [r.sub, r.bien || r.activo || 'General', r.compania, App.num(r.cuota) + ' (' + App.fdate(r.ultimo) + ')', App.num(r.ano), App.num(r.anoPrev), App.fdate(r.proximo)]), foot: ['Total', '', '', '', App.num(impAno), App.num(impPrev), ''], numCols: [3, 4, 5] }
     ]);
   };
 })(window.App);
