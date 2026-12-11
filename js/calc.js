@@ -354,8 +354,12 @@
       `Un traspaso entre cuentas propias debería aparecer dos veces (sale de una y entra en otra). Se admite un desfase de hasta ${desfase} días entre bancos (45 en tarjetas). Si la otra cuenta no está registrada, el saldo global queda descuadrado.`,
       huerf.map(m => {
         const c = mv.find(x => x.id !== m.id && x.cuenta !== m.cuenta && Math.abs((+x.importe) + (+m.importe)) < 0.02 && dias(m, x) <= 15);
-        return { code: `${m.cuenta} ${App.fdate(m.fecha)} · ${m.agrup}`, n: 1, importe: m.importe, ejemplo: m.concepto + (c ? ` ⟶ posible contrapartida (${Math.round(dias(m, c))} días): ${c.cuenta} ${App.fdate(c.fecha)} tipo ${c.tipo} ${c.agrup}` : ''), movs: [m] };
-      }));
+        // retirada de un banco hacia una cuenta de efectivo (agrup Tra:<cuenta>, p. ej. Tra:Efagr): el efectivo no tiene extracto,
+        // así que su entrada hay que crearla a mano → se ofrece crearla
+        const sub = (m.agrup || '').split(':')[1] || '';
+        const dest = !c && +m.importe < 0 && sub ? App.state.cuentas.find(x => x.id.toLowerCase() === sub.toLowerCase() && x.id !== m.cuenta && /efectivo/i.test((x.tipo || '') + ' ' + (x.banco || ''))) : null;
+        return { code: `${m.cuenta} ${App.fdate(m.fecha)} · ${m.agrup}`, n: 1, importe: m.importe, ejemplo: m.concepto + (c ? ` ⟶ posible contrapartida (${Math.round(dias(m, c))} días): ${c.cuenta} ${App.fdate(c.fecha)} tipo ${c.tipo} ${c.agrup}` : dest ? ` ⟶ falta la entrada en ${dest.id}` : ''), movs: [m], destino: dest ? dest.id : '' };
+      }), { fix: 'crearEfectivo' });
     add('traspasos-otro-tipo', 'baja', 'Traspasos cuya contrapartida está registrada con otro tipo',
       'La pareja existe (dentro del desfase admitido), pero en una cuenta es traspaso y en la otra ingreso o gasto. Si el dinero solo se movió entre tus cuentas, ambos lados deberían ser T.',
       otroTipo);

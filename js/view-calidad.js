@@ -100,6 +100,7 @@
         <div class="body"><p class="small">${App.esc(is.explain)}</p>
         ${is.fix === 'borrarDuplicados' ? '<p><button class="btn btn-danger btn-sm" data-dupall>Eliminar todas las copias sobrantes (se conserva una)</button></p>' : ''}
         ${is.fix === 'actividadSocio' ? '<p><button class="btn btn-primary btn-sm" data-actall>Corregir todos</button></p>' : ''}
+        ${is.fix === 'crearEfectivo' && is.items.some(it => it.destino) ? `<p><button class="btn btn-primary btn-sm" data-efeall>Crear las ${is.items.filter(it => it.destino).length} entradas de efectivo que faltan</button></p>` : ''}
         ${SUST[is.id] ? `<p class="row small"><span>La columna <b>Sustituir por</b> trae una propuesta cuando la app encuentra un código equivalente en tu maestro. Revísala, cámbiala si hace falta y pulsa <b>Aplicar</b>, o</span><button class="btn btn-sm btn-primary" data-allsust="${k}">Aplicar todas las propuestas marcadas</button></p>` : ''}
         <div class="table-wrap" style="max-height:420px"><table class="t"><thead><tr>${SUST[is.id] ? '<th></th>' : ''}<th>Código / grupo</th><th class="num">Nº</th><th class="num">Importe</th><th>Ejemplo / detalle</th>${SUST[is.id] ? '<th>Sustituir por</th>' : ''}<th></th></tr></thead><tbody>
         ${is.items.map((it, j) => { const sug = SUST[is.id] ? (it.maestro || App.sugerirCodigo(is.id, it.code)) : '';
@@ -137,6 +138,11 @@
         if (!(await App.confirm(`¿Convertir en reparto/aportación (ingreso o gasto) estos ${it.n} movimiento(s)?\n\n${it.movs.map(m => `${App.fdate(m.fecha)} ${m.cuenta} ${App.num(m.importe)}`).join('\n')}`))) return;
         App.corregirActividad(it); await App.db.save(); App.toast('Corregido'); return after();
       }
+      if (is.fix === 'crearEfectivo') {
+        const m = it.movs[0];
+        if (!(await App.confirm(`¿Crear en ${it.destino} la entrada de +${App.num(-m.importe)} € del ${App.fdate(m.fecha)} (retirada de ${m.cuenta})?`))) return;
+        await App.addMovs([entradaEfectivo(m, it.destino)]); App.toast('Entrada creada en ' + it.destino); return after();
+      }
       if (is.fix === 'crearArea') return App.editMaster('areas', null, after, { id: it.code });
       if (is.fix === 'crearTipo') return App.editMaster('tipos', null, after, { id: it.code });
       if (is.fix === 'crearBien') return App.editMaster('bienes', null, after, { id: it.code, nombre: it.code });
@@ -152,6 +158,11 @@
       if (!(await App.confirm(`¿Corregir los ${is.items.length} casos (${is.items.reduce((a, x) => a + x.n, 0)} movimientos) como repartos/aportaciones?`))) return;
       is.items.forEach(it => App.corregirActividad(it)); await App.db.save(); App.toast('Corregidos'); App.render();
     };
+    const ea = App.$('[data-efeall]'); if (ea) ea.onclick = async () => {
+      const its = issues.find(i => i.fix === 'crearEfectivo').items.filter(it => it.destino);
+      if (!(await App.confirm(`Se crearán ${its.length} entradas en efectivo (contrapartida de las retiradas de cajero):\n\n${its.map(it => `${App.fdate(it.movs[0].fecha)}  ${it.destino}  +${App.num(-it.movs[0].importe)}  (desde ${it.movs[0].cuenta})`).join('\n')}\n\n¿Continuar?`))) return;
+      await App.addMovs(its.map(it => entradaEfectivo(it.movs[0], it.destino))); App.toast(`${its.length} entradas creadas`); App.render();
+    };
     const da = App.$('[data-dupall]'); if (da) da.onclick = async () => {
       const is = issues.find(i => i.fix === 'borrarDuplicados'); const del = new Set(is.items.flatMap(it => it.movs.slice(1).map(m => m.id)));
       if (await App.confirm(`¿Eliminar ${del.size} movimientos duplicados?`)) { App.state.movimientos = App.state.movimientos.filter(m => !del.has(m.id)); await App.db.save(); App.render(); }
@@ -162,7 +173,16 @@
       { name: 'Movimientos afectados', rows: issues.flatMap(i => i.items.flatMap(it => (it.movs || []).map(m => ({ Incidencia: i.title, Codigo: it.code, ...App.movsToRows([m])[0] })))) }]);
     App.updateBadge();
   };
+  // Entrada en la cuenta de efectivo que corresponde a una retirada de cajero (mismo formato que las que ya registras a mano)
+  function entradaEfectivo(m, destino) {
+    const banco = App.cuentaOf(m.cuenta);
+    return { fecha: m.fecha, fechaValor: m.fecha, cuenta: destino, importe: -(+m.importe), saldo: null, tipo: 'T', area: m.area || '', agrup: m.agrup,
+      concepto: `${String(m.concepto || '').split(/[;\/]/)[0].trim() || 'Retirada'};Desde ${banco?.banco || ''} ${m.cuenta}`.replace(/\s+/g, ' '),
+      activo: '', beneficiario: '', estado: 'R', obs: 'Creado desde Calidad de datos' };
+  }
+
   function fixBtn(is, it, k, j) {
+    if (is.fix === 'crearEfectivo') return it.destino ? `<button class="btn btn-sm" data-fix="${k}:${j}">Crear entrada en ${App.esc(it.destino)}</button>` : '';
     const label = { crearAgrup: 'Crear en maestro', crearArea: 'Crear área', crearTipo: 'Crear tipo', crearBien: 'Crear bien', borrarDuplicados: 'Quitar copias', actividadSocio: 'Corregir', parPersonal: it.caso === 'fecha' ? 'Igualar fecha' : it.caso === 'importe' ? 'Corregir importe' : 'Crear apuntes', unificarAgrup: 'Unificar', unificarCuenta: it.maestro ? 'Unificar' : 'Crear cuenta' }[is.fix];
     return label ? `<button class="btn btn-sm" data-fix="${k}:${j}">${label}</button>` : '';
   }
